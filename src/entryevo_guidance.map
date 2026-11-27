@@ -1,0 +1,8 @@
+ENTRYEVO_GUIDANCE_0.1 {
+  global:
+    CinemoCreateIAP;
+    _ZNK14NmeIAP2Message6EncodeER8NmeArrayIhE;
+    _ZN14NmeIAP2Message6DecodeEPKhi;
+  local:
+    *;
+};
