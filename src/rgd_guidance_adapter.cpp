@@ -38,6 +38,7 @@ bool known_id(PayloadKind kind, std::uint16_t id) {
   switch (id) {
     case 0x0001: case 0x0002: case 0x0003: case 0x0004: case 0x0005:
     case 0x0007: case 0x0008: case 0x0009: case 0x000a: case 0x000b:
+    case 0x000d:
       return true;
     default:
       return false;
@@ -48,7 +49,111 @@ bool text_id(PayloadKind kind, std::uint16_t id) {
   if (kind == PayloadKind::kUpdate) {
     return id == 0x0003 || id == 0x0004 || id == 0x0013;
   }
-  return id == 0x0002 || id == 0x0004;
+  return id == 0x0002 || id == 0x0004 || id == 0x000d;
+}
+
+bool contains_case_insensitive(const std::string& haystack, const char* needle) {
+  if (needle == nullptr || needle[0] == '\0') return false;
+  const std::size_t nlen = std::strlen(needle);
+  if (haystack.size() < nlen) return false;
+  for (std::size_t i = 0; i + nlen <= haystack.size(); ++i) {
+    bool match = true;
+    for (std::size_t j = 0; j < nlen; ++j) {
+      unsigned char a = static_cast<unsigned char>(haystack[i + j]);
+      unsigned char b = static_cast<unsigned char>(needle[j]);
+      if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+      if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+      if (a != b) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+bool is_toll_maneuver(const std::string& desc, const std::string& after_road) {
+  return desc.find("收费站") != std::string::npos ||
+         after_road.find("收费站") != std::string::npos ||
+         contains_case_insensitive(desc, "toll booth") ||
+         contains_case_insensitive(desc, "toll plaza") ||
+         contains_case_insensitive(after_road, "toll booth") ||
+         contains_case_insensitive(after_road, "toll plaza");
+}
+
+std::string extract_exit_code_from_text(const std::string& text) {
+  // Match English "Exit 15A" / "exit 12" or Chinese "出口15" / "15号出口".
+  const std::size_t en = text.find("Exit ");
+  const std::size_t en_low = (en == std::string::npos) ? text.find("exit ") : en;
+  if (en_low != std::string::npos) {
+    std::size_t p = en_low + 5;
+    std::string code;
+    while (p < text.size() && code.size() < 8) {
+      const char c = text[p];
+      if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+          (c >= 'a' && c <= 'z') || c == '-') {
+        code.push_back(c);
+        ++p;
+      } else {
+        break;
+      }
+    }
+    if (!code.empty()) return code;
+  }
+  const std::string cn_tag = "出口";
+  const std::size_t cn = text.find(cn_tag);
+  if (cn != std::string::npos) {
+    // Check digits/letters right after "出口" (e.g. "出口15A").
+    std::size_t p = cn + cn_tag.size();
+    while (p < text.size() && text[p] == ' ') ++p;
+    std::string after;
+    while (p < text.size() && after.size() < 8) {
+      const char c = text[p];
+      if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+          (c >= 'a' && c <= 'z')) {
+        after.push_back(c);
+        ++p;
+      } else {
+        break;
+      }
+    }
+    if (!after.empty()) return after;
+    // Check digits/letters before "号出口" or "出口" (e.g. "15号出口").
+    std::size_t end = cn;
+    const std::string hao = "号";
+    if (end >= hao.size() &&
+        text.compare(end - hao.size(), hao.size(), hao) == 0) {
+      end -= hao.size();
+    }
+    std::size_t start = end;
+    while (start > 0 && end - start < 8) {
+      const char c = text[start - 1];
+      if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+          (c >= 'a' && c <= 'z')) {
+        --start;
+      } else {
+        break;
+      }
+    }
+    if (start < end) return text.substr(start, end - start);
+  }
+  return "";
+}
+
+std::string format_road_with_exit(const std::string& road,
+                                  const std::string& exit_info) {
+  if (exit_info.empty()) return road;
+  if (!road.empty() && road.find(exit_info) != std::string::npos) {
+    return road;
+  }
+  const bool has_label =
+      exit_info.find("出口") != std::string::npos ||
+      contains_case_insensitive(exit_info, "exit");
+  const std::string prefix =
+      has_label ? ("[" + exit_info + "]") : ("[" + exit_info + "出口]");
+  if (road.empty()) return prefix;
+  return prefix + " " + road;
 }
 
 bool valid_text_value(const std::uint8_t* value, std::size_t size) {
@@ -233,6 +338,16 @@ RgdAdapterOutcome RgdGuidanceAdapter::handle_maneuver(
   }
   entry.description = parsed.desc;
   entry.after_road = parsed.after_road;
+  std::size_t exit_info_len = 0;
+  const std::uint8_t* exit_info_val =
+      iap2_tlv_find(payload, size, 0x000du, &exit_info_len);
+  if (exit_info_val != nullptr && exit_info_len > 0) {
+    std::size_t len = exit_info_len;
+    while (len > 0 && exit_info_val[len - 1] == 0) --len;
+    entry.exit_info.assign(reinterpret_cast<const char*>(exit_info_val), len);
+  } else {
+    entry.exit_info = extract_exit_code_from_text(entry.description);
+  }
   maneuvers_[entry.index % maneuvers_.size()] = entry;
 
   if (have_update_ && current_index_ == entry.index) {
@@ -308,7 +423,8 @@ RgdAdapterOutcome RgdGuidanceAdapter::handle_update(
   // RouteGuidanceState: 0=NoRouteSet, 1=Active, 2=Arrived, 3=Loading,
   // 4=Locating, 5=Rerouting, 6=ProceedToRoute.
   if (current_route_state_ == 0 ||
-      (current_route_state_ == 2 && !seen[0x000d])) {
+      (current_route_state_ == 2 && !seen[0x000d]) ||
+      (seen[0x000e] && parsed.maneuver_count == 0)) {
     GuidanceUpdate ended;
     ended.at_ms = now_ms;
     ended.state = RouteState::kEnded;
@@ -394,19 +510,24 @@ RgdAdapterOutcome RgdGuidanceAdapter::render_current(std::uint64_t now_ms) {
   int exit_number = 0;
   const int aa_type = rgd_apple_to_aa_type(maneuver->apple_type,
                                            maneuver->driving_side, &exit_number);
-  update.maneuver_type = static_cast<std::uint32_t>(aa_type);
+  update.maneuver_type =
+      is_toll_maneuver(maneuver->description, maneuver->after_road)
+          ? 50U  // Dedicated toll booth icon
+          : static_cast<std::uint32_t>(aa_type);
   update.distance_m = current_distance_m_;
   metric_text(current_distance_m_, &update.distance_text,
               &update.display_distance_unit);
   // Prefer the upcoming road to turn/exit onto (AfterManeuverRoadName),
   // falling back to current road and maneuver description only if absent.
+  std::string base_road;
   if (!maneuver->after_road.empty()) {
-    update.road = maneuver->after_road;
+    base_road = maneuver->after_road;
   } else if (!current_road_.empty()) {
-    update.road = current_road_;
+    base_road = current_road_;
   } else {
-    update.road = maneuver->description;
+    base_road = maneuver->description;
   }
+  update.road = format_road_with_exit(base_road, maneuver->exit_info);
   update.left_hand_traffic = maneuver->driving_side == 1;
   update.roundabout_exit = static_cast<std::uint32_t>(exit_number);
   update.step_length_m = maneuver->step_length_m;

@@ -67,6 +67,7 @@ class RgdGuidanceAdapter {
     std::string junction_angles;
     std::string description;
     std::string after_road;
+    std::string exit_info;
   };
 
   struct LaneEntry {

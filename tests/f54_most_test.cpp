@@ -139,22 +139,22 @@ void test_oem_junction_and_capsule_bar() {
   frame.handles = entryevo::f54_default_handles();
   frame.picture_box = entryevo::f54_default_picture_box();
   frame.guidance.maneuver_type = 8;  // AA_TURN_RIGHT
-  frame.guidance.distance_m = 300;
+  frame.guidance.distance_m = 200;
   frame.guidance.step_length_m = 800;
-  frame.guidance.distance_text = "300";
+  frame.guidance.distance_text = "200";
   frame.guidance.display_distance_unit = 1;
-  frame.guidance.road = "STRMEC NA PREDELU";
+  frame.guidance.road = "[15出口] 京港澳高速";
   frame.guidance.junction_type = 0;
-  frame.guidance.exit_angle = 110;
-  frame.guidance.junction_angles = "0,110";
+  frame.guidance.exit_angle = 25;
+  frame.guidance.junction_angles = "-92,-88,-3,2,25,89,93";
   frame.guidance.lanes = "0/1000/0;2/90/90";
 
   check(entryevo::f54_approach_level(frame.guidance) == 7,
-        "300m in 500m countdown zone yields approach level 7");
-  frame.guidance.distance_m = 600;
+        "200m in 300m countdown zone yields approach level 7");
+  frame.guidance.distance_m = 350;
   check(entryevo::f54_approach_level(frame.guidance) == 0,
-        "600m outside 500m countdown zone hides capsule bar");
-  frame.guidance.distance_m = 300;
+        "350m outside 300m countdown zone hides capsule bar");
+  frame.guidance.distance_m = 200;
 
   std::uint16_t next_buf = 0;
   const std::vector<entryevo::F54MostCall> calls =
@@ -173,6 +173,24 @@ void test_oem_junction_and_capsule_bar() {
   }
   check(saw_accent && saw_dim && saw_main && polygons >= 15,
         "OEM junction renders accent casing (5), asphalt/frame (3), route+capsule+lanes (4)");
+
+  // Minimalist Apple Maps-style toll booth icon (maneuver_type == 50).
+  frame.guidance.maneuver_type = 50;
+  frame.guidance.lanes.clear();
+  frame.guidance.distance_m = 250;
+  std::uint16_t toll_buf = 0;
+  const std::vector<entryevo::F54MostCall> toll_calls =
+      entryevo::f54_draw_frame_calls(frame, next_buf, &toll_buf, 120, 72);
+  bool toll_accent = false;
+  bool toll_main = false;
+  for (const entryevo::F54MostCall& c : toll_calls) {
+    if (c.function == entryevo::kHudSetFillColor && c.data.size() == 3) {
+      if (c.data[2] == entryevo::kHudColorAccent) toll_accent = true;
+      if (c.data[2] == entryevo::kHudColorMain) toll_main = true;
+    }
+  }
+  check(toll_accent && toll_main,
+        "toll booth icon renders OEM accent outline and bright white kiosk/gate");
 }
 
 }  // namespace

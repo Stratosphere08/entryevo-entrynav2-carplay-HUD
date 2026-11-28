@@ -79,10 +79,10 @@ bool F54MostController::submit(const F54DisplayFrame& frame) {
     return false;
   }
   if (frame.kind == F54FrameKind::kClear) {
-    // Allow a startup kClear probe in kIdle to kick off Registry + 0xC04
-    // discovery so layout_.output_enabled becomes true without drawing.
-    if (phase_ != F54MostPhase::kIdle && !drawn_ && !have_pending_ &&
-        batch_ != Batch::kDraw) {
+    // Allow startup kClear probe in kIdle and always honor explicit kClear
+    // when we have ever drawn on this session (guards against missed clears).
+    if (phase_ != F54MostPhase::kIdle && !drawn_ && last_send_at_ == 0 &&
+        !have_pending_ && batch_ != Batch::kDraw) {
       return true;
     }
   } else if (drawn_ && !have_pending_ && batch_ == Batch::kNone &&

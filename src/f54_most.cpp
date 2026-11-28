@@ -583,13 +583,12 @@ bool f54_parse_lanes(const std::string& encoded, std::vector<F54Lane>* out) {
 int f54_approach_level(const GuidanceUpdate& guidance) {
   // AA_DEPART (1) is a start marker, not an upcoming turn.
   if (guidance.maneuver_type == 1) return 0;
-  // Match OEM MINI F54 HUD countdown zone (~500m, or shorter if the step is
-  // shorter, down to 50m). At 300m in a 500m zone this yields level 7 (~70%),
-  // closely matching the factory HUD capsule bar.
+  // 300m countdown zone (or shorter if step_length_m is 50..299m) so the
+  // vertical capsule bar moves visibly across 300m -> 200m -> 100m -> 0m.
   const std::uint32_t zone =
-      (guidance.step_length_m >= 50U && guidance.step_length_m < 500U)
+      (guidance.step_length_m >= 50U && guidance.step_length_m < 300U)
           ? guidance.step_length_m
-          : 500U;
+          : 300U;
   if (guidance.distance_m >= zone) return 0;
   const std::uint32_t remaining_pct = (guidance.distance_m * 10U) / zone;
   const std::uint32_t level = remaining_pct + 1U;
@@ -618,6 +617,35 @@ std::vector<int> parse_angle_list(const std::string& csv) {
 Vec2 nav_dir(int angle_deg) {
   const double rad = static_cast<double>(angle_deg) * kPi / 180.0;
   return {std::sin(rad), -std::cos(rad)};
+}
+
+// Simplify noisy multi-lane intersection angles into at most 3 clean canonical
+// side-road branches (straight 0, left -90, right +90, diagonal ±45/±135) so
+// complex multi-lane intersections render as crisp, readable junction types.
+std::vector<int> simplify_side_angles(const std::vector<int>& raw_angles,
+                                      bool have_route, int exit_a) {
+  std::vector<int> clean;
+  for (int a : raw_angles) {
+    int na = normalize_angle(a);
+    if (std::abs(na) >= 160) continue;  // skip incoming stem behind us
+    // Snap near-cardinal angles so intersections look crisp and orthogonal.
+    if (std::abs(na) <= 18) na = 0;
+    else if (std::abs(na - 90) <= 18) na = 90;
+    else if (std::abs(na + 90) <= 18) na = -90;
+    if (have_route && std::abs(normalize_angle(na - exit_a)) <= 16) continue;
+    bool dup = false;
+    for (int existing : clean) {
+      if (std::abs(normalize_angle(na - existing)) <= 32) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      clean.push_back(na);
+      if (clean.size() >= 3) break;
+    }
+  }
+  return clean;
 }
 
 // Fallback exit heading when CarPlay does not provide an explicit exit_angle.
@@ -659,15 +687,50 @@ bool default_exit_angle(std::uint32_t aa_type, int* out_angle) {
   }
 }
 
+// Build minimalist Apple Maps-style toll booth icon in 0..100 space:
+// compact toll kiosk on the right + single raised barrier gate arm extending
+// left + clean road arrow underneath.
+void build_toll_booth_icon(std::vector<Poly2>* casing_out,
+                           std::vector<Poly2>* fill_out,
+                           std::vector<Poly2>* main_out) {
+  auto rect = [](double x0, double y0, double x1, double y1) -> Poly2 {
+    return {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+  };
+  // Kiosk outer OEM accent border (color 5: day-green / night-orange).
+  casing_out->push_back(rect(62.0, 14.0, 94.0, 26.0));  // roof canopy
+  casing_out->push_back(rect(66.0, 24.0, 90.0, 74.0));  // booth body
+  // Raised barrier gate arm outer border extending from booth to upper-left.
+  casing_out->push_back(make_shaft({68.0, 50.0}, {14.0, 22.0}, 5.5));
+  // Road shoulder borders below gate.
+  casing_out->push_back(make_shaft({22.0, 94.0}, {32.0, 62.0}, 4.0));
+  casing_out->push_back(make_shaft({58.0, 94.0}, {48.0, 62.0}, 4.0));
+
+  // Booth window + road interior in dark grey (color 3).
+  fill_out->push_back({{24.0, 94.0}, {56.0, 94.0}, {47.0, 64.0}, {33.0, 64.0}});
+
+  // Bright white kiosk + raised barrier gate + forward arrow (color 4).
+  main_out->push_back(rect(65.0, 17.0, 91.0, 23.0));  // roof
+  main_out->push_back(rect(69.0, 26.0, 87.0, 71.0));  // booth body
+  main_out->push_back(make_shaft({69.0, 50.0}, {16.0, 23.0}, 2.8));  // gate arm
+  main_out->push_back(make_shaft({40.0, 92.0}, {40.0, 76.0}, 4.5));  // arrow stem
+  main_out->push_back(make_head({40.0, 78.0}, {40.0, 64.0}, 10.5));  // arrow tip
+}
+
 // Build 3-layer OEM MINI F54 junction overview polygons in 0..100 space:
 //   - casing_out (color 5: OEM day-green / night-orange): outer road border
 //   - fill_out   (color 3: dark grey): inner road asphalt surface
 //   - main_out   (color 4: bright white): active route line + crisp arrowhead
-// Matches the factory MINI F54 HUD map-slice aesthetic.
+// Roads are wide and fork low (~2/3 down from top) so small-angle highway
+// ramps and multi-lane intersections stay bold and unmistakable.
 bool build_junction_overview(const GuidanceUpdate& g,
                              std::vector<Poly2>* casing_out,
                              std::vector<Poly2>* fill_out,
                              std::vector<Poly2>* main_out) {
+  if (g.maneuver_type == 50) {
+    build_toll_booth_icon(casing_out, fill_out, main_out);
+    return true;
+  }
+
   const bool is_roundabout =
       (g.junction_type == 1) || g.maneuver_type == 30 ||
       g.maneuver_type == 32 || g.maneuver_type == 43 ||
@@ -676,44 +739,39 @@ bool build_junction_overview(const GuidanceUpdate& g,
   const bool has_exit = (g.exit_angle >= -180 && g.exit_angle <= 180);
 
   if (is_roundabout) {
-    const Vec2 c = {50.0, 46.0};
+    const Vec2 c = {50.0, 48.0};
     const int exit_a = has_exit ? normalize_angle(g.exit_angle) : 0;
     const std::vector<int> stubs =
-        angles.empty() ? std::vector<int>{-90, 0, 90} : angles;
+        angles.empty() ? std::vector<int>{-90, 0, 90}
+                       : simplify_side_angles(angles, true, exit_a);
 
     // Layer 1 (casing, color 5) + Layer 2 (asphalt fill, color 3): ring + stems.
     for (int i = 0; i < 8; ++i) {
       casing_out->push_back(
-          make_ring_arc(c, 13.5, 29.5, i * 45.0, (i + 1) * 45.0));
+          make_ring_arc(c, 13.0, 31.0, i * 45.0, (i + 1) * 45.0));
       fill_out->push_back(
-          make_ring_arc(c, 17.0, 26.0, i * 45.0, (i + 1) * 45.0));
+          make_ring_arc(c, 17.5, 26.5, i * 45.0, (i + 1) * 45.0));
     }
-    casing_out->push_back(make_shaft({50.0, 94.0}, {50.0, 71.0}, 11.5));
-    fill_out->push_back(make_shaft({50.0, 94.0}, {50.0, 71.0}, 8.0));
+    casing_out->push_back(make_shaft({50.0, 96.0}, {50.0, 72.0}, 13.5));
+    fill_out->push_back(make_shaft({50.0, 96.0}, {50.0, 72.0}, 9.0));
 
-    for (int a : stubs) {
-      const int na = normalize_angle(a);
-      if (std::abs(na) >= 165) continue;
+    for (int na : stubs) {
       const Vec2 d = nav_dir(na);
-      const bool is_ex = (std::abs(normalize_angle(na - exit_a)) <= 12);
-      const double cw = is_ex ? 11.0 : 9.0;
-      const double fw = is_ex ? 7.5 : 5.5;
       const Vec2 p0 = {c.x + d.x * 23.0, c.y + d.y * 23.0};
-      const Vec2 p1 = {c.x + d.x * 46.0, c.y + d.y * 46.0};
-      casing_out->push_back(make_shaft(p0, p1, cw));
-      fill_out->push_back(make_shaft(p0, p1, fw));
+      const Vec2 p1 = {c.x + d.x * 48.0, c.y + d.y * 48.0};
+      casing_out->push_back(make_shaft(p0, p1, 11.5));
+      fill_out->push_back(make_shaft(p0, p1, 7.2));
     }
-    // Ensure active exit road exists even if angles[] omitted it.
     {
       const Vec2 ed = nav_dir(exit_a);
       const Vec2 p0 = {c.x + ed.x * 23.0, c.y + ed.y * 23.0};
-      const Vec2 p1 = {c.x + ed.x * 46.0, c.y + ed.y * 46.0};
-      casing_out->push_back(make_shaft(p0, p1, 11.0));
-      fill_out->push_back(make_shaft(p0, p1, 7.5));
+      const Vec2 p1 = {c.x + ed.x * 48.0, c.y + ed.y * 48.0};
+      casing_out->push_back(make_shaft(p0, p1, 13.5));
+      fill_out->push_back(make_shaft(p0, p1, 9.0));
     }
 
     // Layer 3 (bright white route arrow, color 4).
-    main_out->push_back(make_shaft({50.0, 92.0}, {50.0, 69.0}, 4.5));
+    main_out->push_back(make_shaft({50.0, 94.0}, {50.0, 70.0}, 5.0));
     double screen_exit = static_cast<double>(exit_a) - 90.0;
     while (screen_exit < 0.0) screen_exit += 360.0;
     while (screen_exit >= 360.0) screen_exit -= 360.0;
@@ -727,14 +785,14 @@ bool build_junction_overview(const GuidanceUpdate& g,
                                : (90.0 - sweep * (i + 1) / segs);
       const double a1 = cw_dir ? (90.0 + sweep * (i + 1) / segs)
                                : (90.0 - sweep * i / segs);
-      main_out->push_back(make_ring_arc(c, 19.0, 24.0, a0, a1));
+      main_out->push_back(make_ring_arc(c, 19.0, 24.5, a0, a1));
     }
     const Vec2 ed = nav_dir(exit_a);
     const Vec2 p0 = {c.x + ed.x * 22.0, c.y + ed.y * 22.0};
     const Vec2 p1 = {c.x + ed.x * 34.0, c.y + ed.y * 34.0};
     const Vec2 tip = {c.x + ed.x * 48.0, c.y + ed.y * 48.0};
-    main_out->push_back(make_shaft(p0, p1, 4.5));
-    main_out->push_back(make_head(p1, tip, 11.5));
+    main_out->push_back(make_shaft(p0, p1, 5.0));
+    main_out->push_back(make_head(p1, tip, 12.5));
     return true;
   }
 
@@ -754,44 +812,75 @@ bool build_junction_overview(const GuidanceUpdate& g,
   }
   if (!have_route && angles.empty()) return false;
 
-  // Shift junction center opposite to the turn direction (matching OEM photo:
-  // vertical stem on the left when turning right, on the right when turning left).
-  double cx = 50.0;
-  if (have_route && exit_a > 20) cx = 36.0;
-  else if (have_route && exit_a < -20) cx = 64.0;
-  const Vec2 c = {cx, 52.0};
+  std::vector<int> side_angles = simplify_side_angles(angles, have_route, exit_a);
 
-  // Layer 1 (casing, color 5) + Layer 2 (dark grey asphalt, color 3).
-  casing_out->push_back(make_shaft({c.x, 96.0}, c, 12.0));
-  casing_out->push_back(make_joint(c, 12.0));
-  fill_out->push_back(make_shaft({c.x, 96.0}, c, 8.2));
-  fill_out->push_back(make_joint(c, 8.2));
-
-  // Side roads from CarPlay junction_angles (if present).
-  for (int a : angles) {
-    const int na = normalize_angle(a);
-    if (std::abs(na) >= 165) continue;
-    if (have_route && std::abs(normalize_angle(na - exit_a)) <= 12) continue;
-    const Vec2 d = nav_dir(na);
-    const Vec2 end_pt = {c.x + d.x * 46.0, c.y + d.y * 46.0};
-    casing_out->push_back(make_shaft(c, end_pt, 10.5));
-    fill_out->push_back(make_shaft(c, end_pt, 6.8));
+  // Widen narrow fork separations (e.g., 15-35 deg highway exits beside a
+  // straight road) to at least 40 deg visually so the split is unmistakable.
+  int draw_exit_a = exit_a;
+  if (have_route && !side_angles.empty()) {
+    for (int sa : side_angles) {
+      const int diff = normalize_angle(draw_exit_a - sa);
+      if (std::abs(diff) > 0 && std::abs(diff) < 40) {
+        draw_exit_a = normalize_angle(sa + (diff > 0 ? 40 : -40));
+      }
+    }
+  } else if (have_route && std::abs(draw_exit_a) > 10 &&
+             std::abs(draw_exit_a) < 38) {
+    draw_exit_a = draw_exit_a > 0 ? 40 : -40;
   }
 
-  // Active exit road casing + asphalt.
+  // Place the fork pivot at ~2/3 down from the top (y = 66) for forks and
+  // forward exits so the upper 2/3 of the canvas cleanly displays the split;
+  // keep orthogonal +/-90 turns slightly higher (y = 54) for balanced T/cross.
+  const bool is_orthogonal_turn =
+      have_route && std::abs(draw_exit_a) >= 75 && std::abs(draw_exit_a) <= 105;
+  double cx = 50.0;
+  if (have_route && draw_exit_a > 20) {
+    cx = side_angles.size() >= 2 ? 46.0 : 34.0;
+  } else if (have_route && draw_exit_a < -20) {
+    cx = side_angles.size() >= 2 ? 54.0 : 66.0;
+  }
+  const double cy = is_orthogonal_turn ? 54.0 : 66.0;
+  const Vec2 c = {cx, cy};
+
+  // Wider OEM road widths for clear legibility on the 120x72 HUD canvas.
+  const double main_casing_w = 15.0;
+  const double main_fill_w = 10.2;
+  const double side_casing_w = 13.0;
+  const double side_fill_w = 8.4;
+
+  // Layer 1 (casing, color 5) + Layer 2 (dark grey asphalt, color 3): stem.
+  casing_out->push_back(make_shaft({c.x, 97.0}, c, main_casing_w));
+  casing_out->push_back(make_joint(c, main_casing_w));
+  fill_out->push_back(make_shaft({c.x, 97.0}, c, main_fill_w));
+  fill_out->push_back(make_joint(c, main_fill_w));
+
+  // Simplified side roads from CarPlay junction_angles.
+  for (int na : side_angles) {
+    const Vec2 d = nav_dir(na);
+    const double branch_len = (std::abs(na) <= 55) ? 58.0 : 48.0;
+    const Vec2 end_pt = {c.x + d.x * branch_len, c.y + d.y * branch_len};
+    casing_out->push_back(make_shaft(c, end_pt, side_casing_w));
+    fill_out->push_back(make_shaft(c, end_pt, side_fill_w));
+  }
+
+  // Active exit road casing + asphalt + bold white route arrow.
   if (have_route) {
-    const Vec2 d = nav_dir(exit_a);
-    const Vec2 road_end = {c.x + d.x * 52.0, c.y + d.y * 52.0};
-    casing_out->push_back(make_shaft(c, road_end, 12.0));
-    fill_out->push_back(make_shaft(c, road_end, 8.2));
+    const Vec2 d = nav_dir(draw_exit_a);
+    const double exit_len = (std::abs(draw_exit_a) <= 55) ? 62.0 : 52.0;
+    const Vec2 road_end = {c.x + d.x * exit_len, c.y + d.y * exit_len};
+    casing_out->push_back(make_shaft(c, road_end, main_casing_w));
+    fill_out->push_back(make_shaft(c, road_end, main_fill_w));
 
     // Layer 3 (bright white route arrow, color 4): stem + pivot + exit arrow.
-    main_out->push_back(make_shaft({c.x, 94.0}, c, 4.5));
-    main_out->push_back(make_joint(c, 4.8));
-    const Vec2 p1 = {c.x + d.x * 26.0, c.y + d.y * 26.0};
-    const Vec2 tip = {c.x + d.x * 42.0, c.y + d.y * 42.0};
-    main_out->push_back(make_shaft(c, p1, 4.5));
-    main_out->push_back(make_head(p1, tip, 11.5));
+    main_out->push_back(make_shaft({c.x, 95.0}, c, 5.2));
+    main_out->push_back(make_joint(c, 5.4));
+    const double shaft_len = (std::abs(draw_exit_a) <= 55) ? 36.0 : 28.0;
+    const double tip_len = (std::abs(draw_exit_a) <= 55) ? 54.0 : 45.0;
+    const Vec2 p1 = {c.x + d.x * shaft_len, c.y + d.y * shaft_len};
+    const Vec2 tip = {c.x + d.x * tip_len, c.y + d.y * tip_len};
+    main_out->push_back(make_shaft(c, p1, 5.2));
+    main_out->push_back(make_head(p1, tip, 13.5));
   } else {
     *main_out = maneuver_polys(g.maneuver_type, g.left_hand_traffic);
   }

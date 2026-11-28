@@ -23,7 +23,8 @@
 namespace {
 
 volatile sig_atomic_t stop_requested = 0;
-const std::uint64_t kGuidanceStaleMs = 25000;
+const std::uint64_t kGuidanceStaleMs = 15000;
+const std::uint64_t kClearVerifyMs = 450;
 
 void request_stop(int) { stop_requested = 1; }
 
@@ -106,6 +107,7 @@ int main() {
 
   bool guidance_active = false;
   std::uint64_t last_guidance_at = 0;
+  std::uint64_t clear_verify_at = 0;
   std::string last_reason;
   bool last_drawn = false;
   int result = 0;
@@ -142,9 +144,17 @@ int main() {
                 &error) &&
             entryevo::guidance_view_from_datagram(datagram, now, &view)) {
           output.set_layout(sink.layout());
+          const bool was_active = guidance_active;
           const bool accepted = output.update(token, session, view);
           guidance_active = datagram.guiding;
-          if (guidance_active) last_guidance_at = now;
+          if (guidance_active) {
+            last_guidance_at = now;
+            clear_verify_at = 0;
+          } else if (was_active || sink.drawn()) {
+            // Schedule a follow-up clear verification pulse in case the first
+            // clear batch raced with an in-flight draw or dropped on MOST.
+            clear_verify_at = now + kClearVerifyMs;
+          }
           char line[192];
           snprintf(line, sizeof(line),
                    "datagram guiding=%u output=%d drawn=%d",
@@ -161,7 +171,17 @@ int main() {
       entryevo::GuidanceView ended;
       (void)output.update(token, session, ended);
       guidance_active = false;
+      clear_verify_at = now + kClearVerifyMs;
       log_line("guidance datagrams stale; owned output cleared");
+    }
+
+    if (!guidance_active && clear_verify_at != 0 && now >= clear_verify_at) {
+      clear_verify_at = 0;
+      entryevo::F54DisplayFrame clear_pulse;
+      clear_pulse.kind = entryevo::F54FrameKind::kClear;
+      clear_pulse.handles = sink.layout().handles;
+      (void)sink.emit(clear_pulse);
+      log_line("follow-up HUD clear verification sent");
     }
 
     output.set_layout(sink.layout());
