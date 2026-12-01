@@ -44,7 +44,7 @@ class F54MostController {
   std::uint16_t kombi_host() const { return terminals_[1].host; }
 
  private:
-  enum class Batch { kNone, kProbe, kDraw, kClear };
+  enum class Batch { kNone, kProbe, kDraw, kClear, kKeepalive };
 
   struct TerminalState {
     std::uint8_t instance = 0;  // 0x00 = HUD, 0x02 = 6WB KOMBI
@@ -79,6 +79,7 @@ class F54MostController {
                              std::uint64_t now_ms);
   void start_draw(const F54DisplayFrame& frame, std::uint64_t now_ms);
   void start_clear(std::uint64_t now_ms);
+  void start_keepalive(std::uint64_t now_ms);
   void finish_batch();
   bool ours(const VmostMessage& message, std::uint64_t now_ms) const;
   void stop();

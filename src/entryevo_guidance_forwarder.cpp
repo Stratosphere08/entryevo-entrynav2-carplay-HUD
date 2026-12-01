@@ -23,7 +23,9 @@
 namespace {
 
 volatile sig_atomic_t stop_requested = 0;
-const std::uint64_t kGuidanceStaleMs = 15000;
+// Only clear as an emergency fallback if CARPLAY crashes or drops without
+// sending guiding=0; normal long straights / red lights can stay quiet >60s.
+const std::uint64_t kGuidanceStaleMs = 180000;
 const std::uint64_t kClearVerifyMs = 450;
 
 void request_stop(int) { stop_requested = 1; }

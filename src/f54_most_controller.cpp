@@ -17,6 +17,7 @@ const std::uint64_t kBatchAckTimeoutMs = 1500;
 const std::uint64_t kLookupTimeoutMs = 1500;
 const unsigned kLookupMaxTries = 3;
 const std::uint64_t kMinBatchGapMs = 80;
+const std::uint64_t kKeepaliveMs = 12000;
 const std::uint64_t kOemHoldMs = 15000;
 const std::uint64_t kEchoWindowMs = 3000;
 const unsigned kMissedLimit = 5;
@@ -246,6 +247,32 @@ void F54MostController::start_clear(std::uint64_t now_ms) {
   }
 }
 
+void F54MostController::start_keepalive(std::uint64_t now_ms) {
+  batch_ = Batch::kKeepalive;
+  batch_ack_ = false;
+  batch_complete_ = false;
+  batch_refused_ = false;
+  batch_sent_at_ = now_ms;
+  last_send_at_ = now_ms;
+
+  for (int i = 0; i < 2; ++i) {
+    const TerminalState& t = terminals_[i];
+    if (!t.present || t.handles.frame == 0) continue;
+    F54MostCall vis;
+    vis.function = kHudSetVisibility;
+    vis.operation = kMostOpStartResultAck;
+    vis.data.push_back(static_cast<std::uint8_t>((t.handles.frame >> 8U) & 0xffU));
+    vis.data.push_back(static_cast<std::uint8_t>(t.handles.frame & 0xffU));
+    vis.data.push_back(1U);
+    std::vector<F54MostCall> calls;
+    calls.push_back(vis);
+    if (!send_packetizer_batch(t, calls, now_ms)) {
+      stop();
+      return;
+    }
+  }
+}
+
 void F54MostController::on_message(const VmostMessage& message,
                                    std::uint64_t now_ms) {
   if (message.fblock == kRegistryFblock && message.function == kRegistryFkt &&
@@ -272,7 +299,7 @@ void F54MostController::on_message(const VmostMessage& message,
     if (message.function == 0x001 && !message.data.empty() &&
         message.data[0] == 0x01) {
       batch_ack_ = true;
-      if (batch_ == Batch::kClear) {
+      if (batch_ == Batch::kClear || batch_ == Batch::kKeepalive) {
         batch_complete_ = true;
       }
     } else if (message.function == 0x005) {
@@ -463,7 +490,13 @@ void F54MostController::tick(std::uint64_t now_ms) {
       break;
 
     case F54MostPhase::kReady:
-      if (!have_pending_) break;
+      if (!have_pending_) {
+        if (drawn_ && now_ms >= foreign_until_ && last_send_at_ != 0 &&
+            now_ms - last_send_at_ >= kKeepaliveMs) {
+          start_keepalive(now_ms);
+        }
+        break;
+      }
       if (last_send_at_ != 0 && now_ms - last_send_at_ < kMinBatchGapMs) break;
       if (now_ms < foreign_until_ && pending_.kind == F54FrameKind::kGuidance) {
         break;
