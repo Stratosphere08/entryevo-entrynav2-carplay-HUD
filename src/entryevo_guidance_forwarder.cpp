@@ -27,6 +27,7 @@ volatile sig_atomic_t stop_requested = 0;
 // sending guiding=0; normal long straights / red lights can stay quiet >60s.
 const std::uint64_t kGuidanceStaleMs = 180000;
 const std::uint64_t kClearVerifyMs = 450;
+const std::uint64_t kMostReconnectMs = 2000;
 
 void request_stop(int) { stop_requested = 1; }
 
@@ -74,6 +75,31 @@ entryevo::SessionToken ready_session(entryevo::AcquisitionSession* session) {
   return token;
 }
 
+bool start_most_sink(std::unique_ptr<entryevo::F54MostSink>* sink_out,
+                     std::unique_ptr<entryevo::F54GuidanceOutput>* output_out) {
+  output_out->reset();
+  if (*sink_out) {
+    (*sink_out)->stop();
+    sink_out->reset();
+  }
+  std::unique_ptr<entryevo::F54MostSink> sink(new entryevo::F54MostSink(
+      std::unique_ptr<entryevo::VmostTransport>(
+          new entryevo::EntryEvoVmostTransport())));
+  std::unique_ptr<entryevo::F54GuidanceOutput> output(
+      new entryevo::F54GuidanceOutput(*sink));
+  // Registry and C04 discovery only. With no owned output this cannot erase OEM
+  // content, and it prevents the layout/first-navigation-frame deadlock.
+  entryevo::F54DisplayFrame probe;
+  probe.kind = entryevo::F54FrameKind::kClear;
+  if (!sink->emit(probe)) {
+    sink->stop();
+    return false;
+  }
+  *sink_out = std::move(sink);
+  *output_out = std::move(output);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -91,23 +117,20 @@ int main() {
     return 1;
   }
 
-  entryevo::F54MostSink sink(std::unique_ptr<entryevo::VmostTransport>(
-      new entryevo::EntryEvoVmostTransport()));
   entryevo::AcquisitionSession session;
   const entryevo::SessionToken token = ready_session(&session);
-  entryevo::F54GuidanceOutput output(sink);
+  std::unique_ptr<entryevo::F54MostSink> sink;
+  std::unique_ptr<entryevo::F54GuidanceOutput> output;
+  std::uint64_t reconnect_at = 0;
 
-  // Registry and C04 discovery only. With no owned output this cannot erase OEM
-  // content, and it prevents the layout/first-navigation-frame deadlock.
-  entryevo::F54DisplayFrame probe;
-  probe.kind = entryevo::F54FrameKind::kClear;
-  if (!sink.emit(probe)) {
-    log_line("forwarder could not start its MOST worker");
-    close(receiver);
-    return 1;
+  if (!start_most_sink(&sink, &output)) {
+    log_line("forwarder initial MOST start failed; will auto-retry");
+    reconnect_at = monotonic_ms() + kMostReconnectMs;
   }
 
   bool guidance_active = false;
+  bool have_latest_view = false;
+  entryevo::GuidanceView latest_view;
   std::uint64_t last_guidance_at = 0;
   std::uint64_t clear_verify_at = 0;
   std::string last_reason;
@@ -127,6 +150,19 @@ int main() {
       break;
     }
 
+    const std::uint64_t now = monotonic_ms();
+
+    if (!sink && reconnect_at != 0 && now >= reconnect_at) {
+      if (start_most_sink(&sink, &output)) {
+        reconnect_at = 0;
+        last_reason.clear();
+        last_drawn = false;
+        log_line("MOST sink reconnected after standby/disconnect");
+      } else {
+        reconnect_at = now + kMostReconnectMs;
+      }
+    }
+
     if (ready > 0 && (input.revents & POLLIN) != 0) {
       char bytes[1401];
       sockaddr_in source;
@@ -140,72 +176,96 @@ int main() {
         entryevo::GuidanceDatagram datagram;
         std::string error;
         entryevo::GuidanceView view;
-        const std::uint64_t now = monotonic_ms();
         if (entryevo::decode_guidance_datagram(
                 std::string(bytes, static_cast<std::size_t>(count)), &datagram,
                 &error) &&
             entryevo::guidance_view_from_datagram(datagram, now, &view)) {
-          output.set_layout(sink.layout());
           const bool was_active = guidance_active;
-          const bool accepted = output.update(token, session, view);
           guidance_active = datagram.guiding;
           if (guidance_active) {
             last_guidance_at = now;
             clear_verify_at = 0;
-          } else if (was_active || sink.drawn()) {
-            // Schedule a follow-up clear verification pulse in case the first
-            // clear batch raced with an in-flight draw or dropped on MOST.
-            clear_verify_at = now + kClearVerifyMs;
+            latest_view = view;
+            have_latest_view = true;
+          } else {
+            have_latest_view = false;
+          }
+          bool accepted = false;
+          if (sink && output) {
+            output->set_layout(sink->layout());
+            accepted = output->update(token, session, view);
+            if (!guidance_active && (was_active || sink->drawn())) {
+              clear_verify_at = now + kClearVerifyMs;
+            }
           }
           char line[192];
           snprintf(line, sizeof(line),
                    "datagram guiding=%u output=%d drawn=%d",
                    datagram.guiding ? 1U : 0U, accepted ? 1 : 0,
-                   sink.drawn() ? 1 : 0);
+                   (sink && sink->drawn()) ? 1 : 0);
           log_line(line);
         }
       }
     }
 
-    const std::uint64_t now = monotonic_ms();
     if (guidance_active && now >= last_guidance_at &&
         now - last_guidance_at >= kGuidanceStaleMs) {
-      entryevo::GuidanceView ended;
-      (void)output.update(token, session, ended);
+      if (sink && output) {
+        entryevo::GuidanceView ended;
+        (void)output->update(token, session, ended);
+        clear_verify_at = now + kClearVerifyMs;
+      }
       guidance_active = false;
-      clear_verify_at = now + kClearVerifyMs;
+      have_latest_view = false;
       log_line("guidance datagrams stale; owned output cleared");
     }
 
-    if (!guidance_active && clear_verify_at != 0 && now >= clear_verify_at) {
+    if (sink && output && !guidance_active && clear_verify_at != 0 &&
+        now >= clear_verify_at) {
       clear_verify_at = 0;
       entryevo::F54DisplayFrame clear_pulse;
       clear_pulse.kind = entryevo::F54FrameKind::kClear;
-      clear_pulse.handles = sink.layout().handles;
-      (void)sink.emit(clear_pulse);
+      clear_pulse.handles = sink->layout().handles;
+      (void)sink->emit(clear_pulse);
       log_line("follow-up HUD clear verification sent");
     }
 
-    output.set_layout(sink.layout());
-    const entryevo::F54LayoutDecision layout = sink.layout();
-    const bool drawn = sink.drawn();
-    if (layout.reason != last_reason || drawn != last_drawn) {
-      char line[1024];
-      snprintf(line, sizeof(line), "most drawn=%d failed=%d %s",
-               drawn ? 1 : 0, sink.failed() ? 1 : 0,
-               layout.reason.c_str());
-      log_line(line);
-      last_reason = layout.reason;
-      last_drawn = drawn;
-    }
-    if (sink.failed()) {
-      result = 1;
-      break;
+    if (sink && output) {
+      const entryevo::F54LayoutDecision layout = sink->layout();
+      output->set_layout(layout);
+      // If we reconnected from standby and already have an active guidance
+      // frame cached, replay it immediately once MOST layout becomes ready.
+      if (guidance_active && have_latest_view && layout.output_enabled &&
+          !sink->drawn()) {
+        (void)output->update(token, session, latest_view);
+      }
+      const bool drawn = sink->drawn();
+      if (layout.reason != last_reason || drawn != last_drawn) {
+        char line[1024];
+        snprintf(line, sizeof(line), "most drawn=%d failed=%d %s",
+                 drawn ? 1 : 0, sink->failed() ? 1 : 0,
+                 layout.reason.c_str());
+        log_line(line);
+        last_reason = layout.reason;
+        last_drawn = drawn;
+      }
+      if (sink->failed()) {
+        log_line("MOST sink stopped/failed (standby or bus reset); scheduling reconnect");
+        output.reset();
+        sink->stop();
+        sink.reset();
+        clear_verify_at = 0;
+        reconnect_at = now + kMostReconnectMs;
+      }
     }
   }
 
-  (void)output.clear(token);
-  sink.stop();
+  if (sink && output) {
+    (void)output->clear(token);
+    output.reset();
+    sink->stop();
+    sink.reset();
+  }
   close(receiver);
   log_line("forwarder stopped");
   return result;

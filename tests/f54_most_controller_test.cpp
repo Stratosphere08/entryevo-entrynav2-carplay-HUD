@@ -217,12 +217,48 @@ void test_startup_clear_probe_enables_layout() {
         "guidance draws after startup probe enables layout");
 }
 
+void test_standby_keepalive_miss_recovers_on_wakeup() {
+  FakeVmostTransport transport;
+  transport.include_kombi = false;
+  entryevo::F54MostController ctrl(transport);
+
+  check(ctrl.submit(sample_frame()), "initial frame submitted");
+  std::uint64_t t = 100;
+  for (int i = 0; i < 60 && !ctrl.drawn() && !ctrl.failed(); ++i) {
+    ctrl.tick(t);
+    t += 50;
+  }
+  check(!ctrl.failed() && ctrl.drawn(), "initial HUD draw succeeds");
+
+  // Simulate driver leaving car without ending navigation: HUD powers down and
+  // stops ACKing keepalives. Controller must NOT fail permanently.
+  transport.answer_draws = false;
+  for (int i = 0; i < 6; ++i) {
+    t += 12500;
+    ctrl.tick(t);
+    t += 1600;
+    ctrl.tick(t);
+  }
+  check(!ctrl.failed(), "controller survives HUD standby without failing");
+  check(!ctrl.drawn(), "drawn flag resets after keepalive misses so wake-up redraws");
+
+  // Car wakes up and CarPlay reconnects with the same maneuver.
+  transport.answer_draws = true;
+  check(ctrl.submit(sample_frame()), "post-wakeup frame submitted");
+  for (int i = 0; i < 40 && !ctrl.drawn() && !ctrl.failed(); ++i) {
+    ctrl.tick(t);
+    t += 50;
+  }
+  check(!ctrl.failed() && ctrl.drawn(), "HUD redraws cleanly after wake-up");
+}
+
 }  // namespace
 
 int main() {
   test_packetizer_dual_terminal();
   test_fallback_when_c04_unanswered();
   test_startup_clear_probe_enables_layout();
+  test_standby_keepalive_miss_recovers_on_wakeup();
   if (failures != 0) {
     std::fprintf(stderr, "%d F54 MOST controller tests failed\n", failures);
     return 1;

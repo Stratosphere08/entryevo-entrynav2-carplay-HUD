@@ -400,12 +400,34 @@ void F54MostController::finish_batch() {
 
   if (batch_refused_) {
     batch_refused_ = false;
+    if (completed == Batch::kKeepalive || completed == Batch::kClear) {
+      // HUD may be retracting or entering standby; drop drawn state so the
+      // next active navigation update redraws cleanly after wake-up.
+      drawn_ = false;
+      missed_ = 0;
+      for (int i = 0; i < 2; ++i) {
+        if (terminals_[i].present) terminals_[i].visible_buffer = 0;
+      }
+      return;
+    }
     layout_.reason = "MOST HUDTerminal refused Packetizer batch";
     stop();
     return;
   }
 
   if (!batch_ack_) {
+    if (completed == Batch::kKeepalive) {
+      if (++missed_ >= 3) {
+        // HUD/MOST likely powered down while user left car without ending
+        // navigation; stop keepalive polling and force redraw on reconnect.
+        drawn_ = false;
+        missed_ = 0;
+        for (int i = 0; i < 2; ++i) {
+          if (terminals_[i].present) terminals_[i].visible_buffer = 0;
+        }
+      }
+      return;
+    }
     if (++missed_ >= kMissedLimit) {
       layout_.reason = "MOST HUDTerminal did not answer 5 consecutive batches";
       stop();
